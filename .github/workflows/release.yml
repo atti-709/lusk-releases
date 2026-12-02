@@ -22,7 +22,7 @@ on:
         required: true
         default: main
       publish:
-        description: "Publish the release (off = build and sign only, a dry run)"
+        description: "Publish the release (off = build, sign and notarize only, a dry run)"
         required: true
         default: true
         type: boolean
@@ -37,6 +37,34 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
+      - name: Check signing and notarization secrets
+        id: creds
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ]; then
+            echo "Missing CSC_LINK or CSC_KEY_PASSWORD secret." >&2
+            exit 1
+          fi
+          if [ -n "$APPLE_API_KEY_B64" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+            echo "$APPLE_API_KEY_B64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+            echo "api_key_path=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_OUTPUT"
+            echo "Notarization: using App Store Connect API Key"
+          elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
+            echo "Notarization: using Apple ID + app-specific password"
+          else
+            echo "Missing notarization secrets (set APPLE_API_KEY_B64/APPLE_API_KEY_ID/APPLE_API_ISSUER or APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID)." >&2
+            exit 1
+          fi
+
       - name: Check out the source
         uses: actions/checkout@v5
         with:
@@ -87,25 +115,25 @@ jobs:
       - name: Build all workspaces including Electron
         run: npm run build:electron
 
-      - name: Bundle and build (unsigned)
+      - name: Bundle, sign, and notarize app
         working-directory: electron
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ steps.creds.outputs.api_key_path }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npm run bundle && electron-builder --publish never
 
-      - name: Sign app with stable designated requirement
+      - name: Verify signature, notarization, and update feed
         run: |
           APP="electron/out/mac-arm64/Lusk.app"
-          # Sign from inside out (Electron requires this order)
-          find "$APP" -name "*.dylib" -exec codesign --force --sign - {} \;
-          find "$APP/Contents/Frameworks" -name "*.app" -exec codesign --force --sign - {} \;
-          find "$APP/Contents/Frameworks" -name "*.framework" -exec codesign --force --sign - {} \;
-          # The same designated requirement every release has had: Squirrel accepts an update
-          # only if it satisfies the running app's requirement
-          codesign --force --sign - \
-            --requirements '=designated => identifier "com.lusk.app"' \
-            "$APP"
-          codesign --verify --deep --strict "$APP" && echo "Signature OK"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          spctl --assess --type exec -vv "$APP"
+          xcrun stapler validate "$APP"
           # The packaged app must read its updates from this repo
           grep -E "owner|repo" "$APP/Contents/Resources/app-update.yml"
           grep -q "repo: lusk-releases" "$APP/Contents/Resources/app-update.yml"
@@ -124,6 +152,9 @@ jobs:
       - name: Repackage and publish
         if: github.event.inputs.publish == 'true'
         working-directory: electron
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: |
           rm -f out/*.dmg out/*.zip
           electron-builder --publish always --prepackaged out/mac-arm64/Lusk.app
