@@ -140,3 +140,16 @@ jobs:
           grep -q '^minimumSystemVersion:' feed/latest-mac.yml || echo "minimumSystemVersion: 22.0.0" >> feed/latest-mac.yml
           cat feed/latest-mac.yml
           gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" feed/latest-mac.yml --clobber
+
+      # The same DMG under a name without the version, so one address always downloads the newest:
+      # https://github.com/atti-709/lusk-releases/releases/latest/download/Lusk-arm64.dmg
+      # (getlusk.com's "Download the app" links there). The update feed (latest-mac.yml) is not touched.
+      - name: Publish the DMG under a fixed name
+        if: github.event.inputs.publish == 'true'
+        working-directory: electron
+        run: |
+          VERSION="v${{ steps.version.outputs.version }}"
+          DMG=$(ls out/*-arm64.dmg | head -1)
+          test -n "$DMG"
+          cp "$DMG" out/Lusk-arm64.dmg
+          gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" out/Lusk-arm64.dmg --clobber
